@@ -362,6 +362,8 @@ TAB_HEADERS = {
     # One row per (service, date, partaker). Generation avoids these people on
     # those dates, and /cancel_role only offers replacements who aren't listed.
     "Unavailability": ["Service", "Date", "Partaker"],
+    # Roles a partaker said they cannot do for a whole service month.
+    "RoleUnavailability": ["Service", "Year", "Month", "Role", "Partaker"],
     # Remembers which group message holds each pinned monthly summary, so it
     # can be edited in place whenever the schedule changes.
     "PostedSummaries": ["Service", "Year", "Month", "ChatID", "MessageID", "Status"],
@@ -773,7 +775,7 @@ def get_adjacent_holders(ss, service_type, roles, dates):
 
 def generate_schedule(service_type, year_month_list, counts, preacher_assignments,
                        filipino_preacher_assignments=None, roles=None, already_filled=None,
-                       unavailable=None, adjacent=None, notes=None):
+                       unavailable=None, role_unavailable=None, adjacent=None, notes=None):
     """
     service_type: "Sunday" or "Wednesday"
     year_month_list: list of (year, month) tuples to generate for, in order.
@@ -803,6 +805,8 @@ def generate_schedule(service_type, year_month_list, counts, preacher_assignment
                       counts for them again here.
     unavailable: {date_str: set(names)} — people who marked that date as one
                       they can't do. HARD rule: never picked for any role that date.
+    role_unavailable: {"YYYY-MM": {role: set(names)}} — people who marked
+                      that role unavailable for the whole service month.
     adjacent: {role: {date_str: person}} from get_adjacent_holders (the Sundays
                       just outside the month), for the "not consecutive" rule.
     notes: list that receives a line whenever a slot had to be filled from
@@ -828,6 +832,7 @@ def generate_schedule(service_type, year_month_list, counts, preacher_assignment
     Returns: (list of (date_str, role, partaker), updated counts dict)
     """
     unavailable = unavailable or {}
+    role_unavailable = role_unavailable or {}
     roles = roles if roles is not None else ROLE_SETS[service_type]
     weekday = SERVICE_WEEKDAY[service_type]
     filipino_preacher_assignments = filipino_preacher_assignments or {}
@@ -883,6 +888,7 @@ def generate_schedule(service_type, year_month_list, counts, preacher_assignment
                     continue
 
                 never = set(unavailable.get(date_str, ()))   # HARD: said they can't do this date
+                never |= set(role_unavailable.get(f"{year:04d}-{month:02d}", {}).get(role, ()))
                 # Preachers never take another partaker role on the same date.
                 never |= {preacher, fil_preacher} - {None, LIVE_BROADCAST}
                 hard_exclude, soft_exclude = set(), set()
@@ -947,7 +953,8 @@ def generate_schedule(service_type, year_month_list, counts, preacher_assignment
     return schedule_rows, counts
 
 
-def generate_predawn_schedule(dates, counts, preacher_assignments, roles=None, already_filled=None):
+def generate_predawn_schedule(dates, counts, preacher_assignments, roles=None, already_filled=None,
+                              role_unavailable=None):
     """Like generate_schedule, but for Predawn's weekly (Mon-Sat) cycle:
     Preacher is manually pre-filled (checked by the caller via
     missing_preacher_dates) and hard-excluded from every other role that
@@ -959,6 +966,7 @@ def generate_predawn_schedule(dates, counts, preacher_assignments, roles=None, a
     behavior, for slots claimed in a preference round."""
     roles = roles if roles is not None else PREDAWN_ROLES
     already_filled = already_filled or {}
+    role_unavailable = role_unavailable or {}
     rows = []
     for d in dates:
         date_str = d.isoformat()
@@ -972,7 +980,9 @@ def generate_predawn_schedule(dates, counts, preacher_assignments, roles=None, a
             if (date_str, role) in already_filled:
                 rows.append((date_str, role, already_filled[(date_str, role)]))
                 continue
-            person = pick_partaker(eligible, counts, taken_today, never={preacher})
+            month_roles = role_unavailable.get(date_str[:7], {})
+            never = {preacher} | set(month_roles.get(role, ()))
+            person = pick_partaker(eligible, counts, taken_today, never=never)
             if person is None:
                 continue
             taken_today.add(person)
@@ -982,7 +992,7 @@ def generate_predawn_schedule(dates, counts, preacher_assignments, roles=None, a
 
 
 def generate_simple_schedule(dates, roles, counts, already_filled=None, unavailable=None, never_by_role=None,
-                             soft_avoid_from_role=None):
+                             soft_avoid_from_role=None, role_unavailable=None):
     """Generic equal-share generator for services with no manual-preacher
     precondition and no cross-role exclusions beyond "not more than 1 role
     per date" — used for Predawn's non-Preacher roles, Sun Stop Sundays
@@ -1001,6 +1011,7 @@ def generate_simple_schedule(dates, roles, counts, already_filled=None, unavaila
     Returns (rows, counts)."""
     already_filled = already_filled or {}
     unavailable = unavailable or {}
+    role_unavailable = role_unavailable or {}
     never_by_role = never_by_role or {}
     soft_avoid_from_role = soft_avoid_from_role or {}
     role_history = defaultdict(set)  # role -> everyone already given that role earlier in this run
@@ -1019,7 +1030,9 @@ def generate_simple_schedule(dates, roles, counts, already_filled=None, unavaila
                 continue
             source_role = soft_avoid_from_role.get(role)
             soft_exclude = set(role_history[source_role]) if source_role else None
-            never = set(unavailable.get(date_str, ())) | set(never_by_role.get(role, {}).get(date_str) or ())
+            never = (set(unavailable.get(date_str, ()))
+                     | set(never_by_role.get(role, {}).get(date_str) or ())
+                     | set(role_unavailable.get(date_str[:7], {}).get(role, ())))
             person = pick_partaker(eligible, counts, taken_today, soft_exclude=soft_exclude, never=never)
             if person is None:
                 continue  # nobody eligible for this role — leave it unassigned
@@ -1450,6 +1463,7 @@ async def select_month(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Dates partakers marked as unavailable in the preference round
     unavailable = get_unavailability(ss, service_type, dates)
+    role_unavailable = get_role_unavailability(ss, service_type, dates)
 
     random_roles = get_random_roles_for_service(ss, service_type)
 
@@ -1459,6 +1473,7 @@ async def select_month(update: Update, context: ContextTypes.DEFAULT_TYPE):
     schedule_rows, counts = generate_schedule(
         service_type, [(year, month)], counts, preacher_assignments, filipino_preacher_assignments,
         roles=random_roles, already_filled=already_filled, unavailable=unavailable,
+        role_unavailable=role_unavailable,
         adjacent=adjacent, notes=notes,
     )
 
@@ -1821,7 +1836,9 @@ async def tech_ask_next_date(query, context: ContextTypes.DEFAULT_TYPE, note="")
     ss = context.user_data["tech_ss"]
     date_str = d.isoformat()
     selected = {name for assigned_date, name in context.user_data["tech_new"] if assigned_date == date_str}
-    eligible = [name for name in get_role_pool(ss, service, role) if name not in selected]
+    role_unavailable = get_role_unavailability(ss, service, [date_str]).get(date_str[:7], {}).get(role, set())
+    eligible = [name for name in get_role_pool(ss, service, role)
+                if name not in selected and name not in role_unavailable]
     buttons = [[InlineKeyboardButton(name, callback_data=name)] for name in eligible]
     if selected:
         buttons.append([InlineKeyboardButton("Done with this date", callback_data="tech_done")])
@@ -2096,6 +2113,7 @@ async def add_service_period(update: Update, context: ContextTypes.DEFAULT_TYPE)
         counts = load_assignment_counts(ss)
         rows, counts = generate_simple_schedule(
             dates, random_roles, counts, already_filled=already_filled,
+            role_unavailable=get_role_unavailability(ss, service, dates),
             never_by_role=preacher_exclusions_for_roles(ss, service, dates, random_roles),
         )
         append_schedule_rows(ss, service, rows, skip_keys=already_filled)
@@ -2271,6 +2289,7 @@ async def generate_service_period(update: Update, context: ContextTypes.DEFAULT_
     schedule_rows, counts = generate_simple_schedule(
         dates, random_roles, counts, already_filled=already_filled, unavailable=unavailable,
         never_by_role=never_by_role, soft_avoid_from_role=soft_avoid_from_role,
+        role_unavailable=get_role_unavailability(ss, service, dates),
     )
     append_schedule_rows(ss, service, schedule_rows, skip_keys=already_filled)
     save_assignment_counts(ss, counts)
@@ -2392,8 +2411,12 @@ async def log_role_ask_next_date(query, context: ContextTypes.DEFAULT_TYPE, note
 
     d = pending[0]
     eligible = context.user_data["log_role_eligible"]
-    buttons = [[InlineKeyboardButton(name, callback_data=name)] for name in eligible]
     role = context.user_data["log_role_role"]
+    service = context.user_data["log_role_service"]
+    excluded = get_role_unavailability(ss=context.user_data["log_role_ss"], service=service,
+                                       dates=[d]).get(d.strftime("%Y-%m"), {}).get(role, set())
+    eligible = [name for name in eligible if name not in excluded]
+    buttons = [[InlineKeyboardButton(name, callback_data=name)] for name in eligible]
     buttons.extend(broadcast_button(context.user_data["log_role_service"]))
     await query.edit_message_text(
         note + f"{role} for {d.strftime('%B %d, %Y')}?", reply_markup=InlineKeyboardMarkup(buttons)
@@ -2410,6 +2433,13 @@ async def log_role_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     service = context.user_data["log_role_service"]
     role = context.user_data["log_role_role"]
     date_str = d.isoformat()
+
+    role_unavailable = get_role_unavailability(ss, service, [d]).get(d.strftime("%Y-%m"), {}).get(role, set())
+    if name in role_unavailable:
+        return await log_role_ask_next_date(
+            query, context,
+            note=f"⛔ {name} marked {role} unavailable for this month.\n\n",
+        )
 
     held_roles = preacher_partaker_conflicts(ss, service, role, date_str, name)
     if held_roles:
@@ -4285,6 +4315,7 @@ def available_replacements(ss, service, date_str, role, current):
     that day (this service, plus the Sunday <-> Filipino Translation link)."""
     pool = get_role_pool(ss, service, role)
     unavailable = get_unavailability(ss, service, [date_str]).get(date_str, set())
+    role_unavailable = get_role_unavailability(ss, service, [date_str]).get(date_str[:7], {}).get(role, set())
     busy = {
         r["Partaker"] for r in ss.worksheet(service).get_all_records()
         if r.get("Date") == date_str and r.get("Role") != role
@@ -4294,7 +4325,8 @@ def available_replacements(ss, service, date_str, role, current):
         busy |= {r["Partaker"] for r in ss.worksheet(other).get_all_records() if r.get("Date") == date_str}
     return [
         p for p in pool
-        if p != current and p not in PLACEHOLDER_PARTAKERS and p not in unavailable and p not in busy
+        if p != current and p not in PLACEHOLDER_PARTAKERS and p not in unavailable
+        and p not in role_unavailable and p not in busy
     ]
 
 
@@ -4507,11 +4539,13 @@ async def special_apply(update: Update, context: ContextTypes.DEFAULT_TYPE):
         taken_today = find_date_taken(ws, date_str, exclude_row=row_num)
         # HARD: never hand the slot to someone who marked that date as unavailable
         unavail = get_unavailability(ss, service, [date_str]).get(date_str, set())
+        role_unavail = get_role_unavailability(ss, service, [date_str]).get(date_str[:7], {}).get(role, set())
         preacher_excluded = preacher_exclusions_for_roles(ss, service, [date_str], [role]).get(role, {}).get(date_str, set())
         candidates = [p for p in eligible if p != person and p not in taken_today
+                      and p not in role_unavail
                       and p not in unavail and p not in preacher_excluded]
         if not candidates:
-            candidates = [p for p in eligible if p != person and p not in unavail
+            candidates = [p for p in eligible if p != person and p not in role_unavail and p not in unavail
                           and p not in preacher_excluded]
         if not candidates:
             continue
@@ -4867,8 +4901,10 @@ async def fill_empty_ask_person(query, context: ContextTypes.DEFAULT_TYPE, note=
     service = context.user_data["fill_empty_service"]
     date_str = context.user_data["fill_empty_date"]
     role = context.user_data["fill_empty_role"]
+    role_unavailable = get_role_unavailability(ss, service, [date_str]).get(date_str[:7], {}).get(role, set())
     eligible = [p for p in get_role_pool(ss, service, role)
-                if not preacher_partaker_conflicts(ss, service, role, date_str, p)]
+                if p not in role_unavailable
+                and not preacher_partaker_conflicts(ss, service, role, date_str, p)]
     if not eligible:
         await query.edit_message_text(f"No eligible person can fill {role} on {date_str} under the Preacher rule.")
         return ConversationHandler.END
@@ -5521,9 +5557,11 @@ def get_open_roles_for_date(ss, round_, date_str, name):
     ws = ss.worksheet(round_["Service"])
     records = ws.get_all_records()
     taken_roles = {r["Role"] for r in records if r["Date"] == date_str}
+    role_unavailable = get_role_unavailability(ss, round_["Service"], [date_str]).get(date_str[:7], {})
     return [
         role for role in get_round_roles(ss, round_)
         if role not in taken_roles and name in get_role_pool(ss, round_["Service"], role)
+        and name not in role_unavailable.get(role, set())
     ]
 
 
@@ -5776,8 +5814,8 @@ async def close_preferences_select(update: Update, context: ContextTypes.DEFAULT
 # /cancel_role's replacement list) then avoids them on those dates.
 
 PREF_SELECT_NAME, PREF_SELECT_DATE, PREF_SELECT_ROLE, PREF_CONFIRM_CONFLICT = range(120, 124)
-# (PREF_SELECT_ROLE / PREF_CONFIRM_CONFLICT are no longer used; the numbers
-# stay reserved so nothing else gets renumbered.)
+# PREF_CONFIRM_CONFLICT remains reserved so nothing else gets renumbered.
+PREF_SELECT_METHOD = 124
 
 PARTAKER_PREFERENCE_NOTE = (
     "Please select the dates you are NOT available to be a partaker. "
@@ -5799,6 +5837,38 @@ def get_unavailability(ss, service, dates):
         if r.get("Service") == service and r.get("Date") in date_strs:
             out[r["Date"]].add(r["Partaker"])
     return out
+
+
+def get_role_unavailability(ss, service, dates):
+    """{YYYY-MM: {role: set(names)}} for monthly role restrictions."""
+    month_keys = {d.strftime("%Y-%m") if isinstance(d, (dt.date, dt.datetime)) else str(d)[:7]
+                  for d in dates}
+    out = defaultdict(lambda: defaultdict(set))
+    for row in ss.worksheet("RoleUnavailability").get_all_records():
+        try:
+            month_key = f"{int(row.get('Year')):04d}-{int(row.get('Month')):02d}"
+        except (TypeError, ValueError):
+            continue
+        role, name = str(row.get("Role", "")).strip(), str(row.get("Partaker", "")).strip()
+        if row.get("Service") == service and month_key in month_keys and role and name:
+            out[month_key][role].add(name)
+    return out
+
+
+def toggle_role_unavailable(ss, service, year, month, role, name):
+    """Toggle one monthly (service, role, partaker) restriction."""
+    ws = ss.worksheet("RoleUnavailability")
+    for i, row in enumerate(ws.get_all_values()[1:], start=2):
+        if len(row) >= 5 and row[0] == service and row[3] == role and row[4] == name:
+            try:
+                same_period = int(row[1]) == int(year) and int(row[2]) == int(month)
+            except (TypeError, ValueError):
+                same_period = False
+            if same_period:
+                ws.delete_rows(i)
+                return False
+    ws.append_rows([[service, year, month, role, name]])
+    return True
 
 
 def toggle_unavailable(ss, service, date_str, name):
@@ -5824,6 +5894,13 @@ def get_round_partaker_names(ss, round_):
             names.update(get_role_pool(ss, service, role))
     names -= PLACEHOLDER_PARTAKERS
     return sorted(names) or get_roster_names(ss)
+
+
+def get_round_partaker_roles(ss, round_, name):
+    """Selectable role preferences for this person; Preacher is waived."""
+    service = round_["Service"]
+    return [role for role in get_round_roles(ss, round_)
+            if role != "Preacher" and name in get_role_pool(ss, service, role)]
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5894,6 +5971,48 @@ def pref_round_still_open(context):
     return is_round_open(get_round(ss, round_["RoundID"]))
 
 
+async def pref_show_methods(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    round_ = context.user_data["pref_round"]
+    month_label = dt.date(int(round_["Year"]), int(round_["Month"]), 1).strftime("%B %Y")
+    buttons = [
+        [InlineKeyboardButton("Date", callback_data="prefmethod:date")],
+        [InlineKeyboardButton("Role", callback_data="prefmethod:role")],
+        [InlineKeyboardButton("Finish", callback_data="prefmethod:done")],
+    ]
+    await update.callback_query.edit_message_text(
+        "I would like to select my unavailability based on:\n"
+        f"{month_label}\n\nChoose Date or Role. You can set both before you finish.",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return PREF_SELECT_METHOD
+
+
+async def pref_select_method(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not pref_round_still_open(context):
+        await query.edit_message_text("This preference round has closed — thanks for checking!")
+        return ConversationHandler.END
+    method = query.data.removeprefix("prefmethod:")
+    if method == "date":
+        return await pref_show_dates(update, context)
+    if method == "role":
+        return await pref_show_roles(update, context)
+    if method == "done":
+        name = context.user_data["pref_name"]
+        marked_dates = sorted(context.user_data["pref_marked"])
+        date_text = ", ".join(dt.date.fromisoformat(d).strftime("%b %d") for d in marked_dates) or "none"
+        role_text = ", ".join(sorted(context.user_data["pref_role_marked"])) or "none"
+        await query.edit_message_text(
+            f"Thanks {name} — saved unavailable dates: {date_text}.\n"
+            f"Unavailable roles for the month: {role_text}.\n"
+            "You can reopen this link before the deadline to change your choices."
+        )
+        return ConversationHandler.END
+    await query.edit_message_text("That preference option is invalid. Please reopen the link.")
+    return ConversationHandler.END
+
+
 async def pref_select_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -5911,11 +6030,16 @@ async def pref_select_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["pref_marked"] = {
         ds for ds, names in get_unavailability(ss, service, dates).items() if name in names
     }
+    role_month = get_role_unavailability(ss, service, dates)
+    month_key = f"{int(round_['Year']):04d}-{int(round_['Month']):02d}"
+    context.user_data["pref_role_marked"] = {
+        role for role, names in role_month.get(month_key, {}).items() if name in names
+    }
     context.user_data["pref_preacher_dates"] = {
         r["Date"] for r in ss.worksheet(service).get_all_records()
         if r.get("Role") == "Preacher" and r.get("Partaker") == name
     }
-    return await pref_show_dates(update, context)
+    return await pref_show_methods(update, context)
 
 
 async def pref_show_dates(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5938,18 +6062,19 @@ async def pref_show_dates(update: Update, context: ContextTypes.DEFAULT_TYPE):
             row = []
     if row:
         buttons.append(row)
-    # Skip the bulk button once every non-preacher date is already marked — nothing left to add.
-    can_mark_more = any(d.isoformat() not in preacher_dates and d.isoformat() not in marked for d in dates)
-    if can_mark_more:
-        buttons.append([InlineKeyboardButton("✖ I'm not available this month", callback_data="all_unavailable")])
-    buttons.append([InlineKeyboardButton("I'm done", callback_data="done")])
+    selectable_dates = [d.isoformat() for d in dates if d.isoformat() not in preacher_dates]
+    all_dates_marked = bool(selectable_dates) and all(ds in marked for ds in selectable_dates)
+    if selectable_dates:
+        label = "Clear all dates" if all_dates_marked else "Select all dates"
+        buttons.append([InlineKeyboardButton(label, callback_data="toggle_all")])
+    buttons.append([InlineKeyboardButton("Done", callback_data="done")])
 
     text = (
         f"Hi {name}! Tap each date you are NOT available (✖ = not available; tap again to undo). "
-        f"Dates you leave alone count as available. Tap 'I'm done' when finished."
+        f"Dates you leave alone count as available. Tap 'Done' to return to the preference options."
     )
-    if can_mark_more:
-        text += " Not available at all this month? Tap 'I'm not available this month' instead of every date."
+    text += (" Use 'Clear all dates' to make every eligible date available."
+             if all_dates_marked else " Use 'Select all dates' to mark every eligible date unavailable.")
     if preacher_dates:
         text += "\n🎤 = you're the Preacher that day, so you're already waived from other roles."
     await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
@@ -5963,29 +6088,27 @@ async def pref_select_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if query.data == "done":
         await query.answer()
-        marked = sorted(context.user_data["pref_marked"])
-        listing = ", ".join(dt.date.fromisoformat(d).strftime("%b %d") for d in marked) if marked else "none"
-        await query.edit_message_text(
-            f"Thanks {name} — your unavailable dates are saved: {listing}.\n"
-            f"You can reopen this link anytime before the deadline to change them."
-        )
-        return ConversationHandler.END
+        return await pref_show_methods(update, context)
 
-    if query.data == "all_unavailable":
+    if query.data == "toggle_all":
         if not pref_round_still_open(context):
             await query.answer()
             await query.edit_message_text("This preference round just closed — sorry!")
             return ConversationHandler.END
-        await query.answer("Marking every date as not available...")
+        await query.answer()
         service = round_["Service"]
         marked = context.user_data["pref_marked"]
         preacher_dates = context.user_data["pref_preacher_dates"]
-        for d in context.user_data["pref_dates"]:
-            date_str = d.isoformat()
-            if date_str in preacher_dates or date_str in marked:
-                continue
-            toggle_unavailable(ss, service, date_str, name)
-            marked.add(date_str)
+        eligible_dates = [d.isoformat() for d in context.user_data["pref_dates"]
+                          if d.isoformat() not in preacher_dates]
+        clear_all = bool(eligible_dates) and all(ds in marked for ds in eligible_dates)
+        for date_str in eligible_dates:
+            if clear_all and date_str in marked:
+                toggle_unavailable(ss, service, date_str, name)
+                marked.discard(date_str)
+            elif not clear_all and date_str not in marked:
+                toggle_unavailable(ss, service, date_str, name)
+                marked.add(date_str)
         return await pref_show_dates(update, context)
 
     date_str = query.data
@@ -6008,6 +6131,98 @@ async def pref_select_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         marked.discard(date_str)
     await query.answer("Marked as not available" if now_unavailable else "Marked as available again")
     return await pref_show_dates(update, context)
+
+
+async def pref_show_roles(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    round_ = context.user_data["pref_round"]
+    name = context.user_data["pref_name"]
+    selected = context.user_data["pref_role_marked"]
+    roles = get_round_partaker_roles(context.user_data["pref_ss"], round_, name)
+    context.user_data["pref_role_options"] = roles
+    buttons, row = [], []
+    for index, role in enumerate(roles):
+        label = f"✅ {role}" if role in selected else role
+        row.append(InlineKeyboardButton(label, callback_data=f"prefrole:r{index}"))
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    all_roles_marked = bool(roles) and all(role in selected for role in roles)
+    if roles:
+        label = "Clear all roles" if all_roles_marked else "Select all roles"
+        buttons.append([InlineKeyboardButton(label, callback_data="prefrole:all")])
+    buttons.append([InlineKeyboardButton("← Preference options", callback_data="prefrole:back")])
+    buttons.append([InlineKeyboardButton("Done", callback_data="prefrole:done")])
+    month_label = dt.date(int(round_["Year"]), int(round_["Month"]), 1).strftime("%B %Y")
+    await update.callback_query.edit_message_text(
+        f"Choose the roles you cannot do for {month_label}. Tap to select or undo; "
+        f"roles you leave alone remain available. Select all roles if needed, then return to the preference options.",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return PREF_SELECT_ROLE
+
+
+async def pref_select_role(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not pref_round_still_open(context):
+        await query.edit_message_text("This preference round has closed — thanks for checking!")
+        return ConversationHandler.END
+
+    data = query.data.removeprefix("prefrole:")
+    if data == "back":
+        return await pref_show_methods(update, context)
+    if data == "done":
+        return await pref_show_methods(update, context)
+
+    if data == "all":
+        round_ = context.user_data["pref_round"]
+        name = context.user_data["pref_name"]
+        roles = context.user_data["pref_role_options"]
+        selected = context.user_data["pref_role_marked"]
+        clear_all = bool(roles) and all(role in selected for role in roles)
+        for role in roles:
+            if clear_all and role in selected:
+                toggle_role_unavailable(
+                    context.user_data["pref_ss"], round_["Service"], int(round_["Year"]),
+                    int(round_["Month"]), role, name,
+                )
+                selected.discard(role)
+            elif not clear_all and role not in selected:
+                toggle_role_unavailable(
+                    context.user_data["pref_ss"], round_["Service"], int(round_["Year"]),
+                    int(round_["Month"]), role, name,
+                )
+                selected.add(role)
+        return await pref_show_roles(update, context)
+
+    role = data
+    round_ = context.user_data["pref_round"]
+    name = context.user_data["pref_name"]
+    valid_roles = get_round_partaker_roles(context.user_data["pref_ss"], round_, name)
+    if not data.startswith("r"):
+        await query.edit_message_text("That role selection is invalid. Please reopen the preference link.")
+        return ConversationHandler.END
+    try:
+        role = context.user_data["pref_role_options"][int(data[1:])]
+    except (ValueError, IndexError, KeyError):
+        await query.edit_message_text("That role selection is invalid. Please reopen the preference link.")
+        return ConversationHandler.END
+    if role not in valid_roles:
+        await query.edit_message_text("That role is no longer available for this preference form.")
+        return ConversationHandler.END
+
+    selected = context.user_data["pref_role_marked"]
+    now_unavailable = toggle_role_unavailable(
+        context.user_data["pref_ss"], round_["Service"], int(round_["Year"]),
+        int(round_["Month"]), role, name,
+    )
+    if now_unavailable:
+        selected.add(role)
+    else:
+        selected.discard(role)
+    return await pref_show_roles(update, context)
 
 
 # ---------------------------------------------------------------------------
@@ -6565,7 +6780,9 @@ def build_app():
         entry_points=[CommandHandler("start", start_command)],
         states={
             PREF_SELECT_NAME: [CallbackQueryHandler(pref_select_name)],
+            PREF_SELECT_METHOD: [CallbackQueryHandler(pref_select_method, pattern=r"^prefmethod:")],
             PREF_SELECT_DATE: [CallbackQueryHandler(pref_select_date)],
+            PREF_SELECT_ROLE: [CallbackQueryHandler(pref_select_role, pattern=r"^prefrole:")],
             SUNSTOP_REP_DEPARTMENT: [CallbackQueryHandler(sunstop_rep_select_department, pattern=r"^sunstop:dept:")],
             SUNSTOP_REP_SLOT: [CallbackQueryHandler(sunstop_rep_select_slot, pattern=r"^sunstop:slot:")],
             SUNSTOP_REP_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, sunstop_rep_enter_name)],
